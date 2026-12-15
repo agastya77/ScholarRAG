@@ -9,7 +9,7 @@ An AI-powered **Retrieval-Augmented Generation (RAG)** pipeline designed for dee
 - **Multi-Modal Extraction** — Text, tables, and figures are cleanly extracted and processed natively.
 - **Table-Aware Text Extraction** — Table and figure regions are geometrically masked out from body text to prevent corrupt, misaligned data from poisoning the context.
 - **Table Extraction (TATR)** — Uses Microsoft's **Table Transformer v1.1-all** (TATR) computer vision model to detect and accurately parse tables into strict Markdown grids.
-- **Table Summarization (Vector Blinding Fix)** — Raw markdown grids are notoriously hard for Dense embeddings to retrieve. Each table is summarized into a dense prose description by **Llama 3.1 8B** before embedding, dramatically improving semantic retrieval recall.
+- **Table Summarization (Vector Blinding Fix)** — Raw markdown grids are notoriously hard for Dense embeddings to retrieve. Each table is summarized into a dense prose description by an LLM (**Qwen 3.8 27B** by default) before embedding, dramatically improving semantic retrieval recall.
 - **Figure OCR** — Text printed inside figures and charts (axis labels, legends, values) is read with **RapidOCR** and indexed together with the figure caption, so charts are searchable by their contents. Figures are not visually described (no colours, shapes or layout).
 - **Hybrid Retrieval** — FAISS (Dense) + BM25 (Sparse) are interleaved for lookups, with BM25 getting priority for exact keyword/metric matches (e.g., `mAP@[.5,.95]`).
 - **Cross-Encoder Reranking** — Retrieved text and image chunks are reranked using `ms-marco-MiniLM-L-6-v2` before being passed to the LLM.
@@ -32,8 +32,9 @@ An AI-powered **Retrieval-Augmented Generation (RAG)** pipeline designed for dee
 | **Reranker** | `cross-encoder/ms-marco-MiniLM-L-6-v2` |
 | **Table Storage** | SQLite (`db/tables.db`) |
 | **Table Extraction OCR** | Microsoft Table Transformer (`microsoft/table-transformer-structure-recognition-v1.1-all`) |
-| **LLM — Answering** | Llama-3.3-70B Versatile via Groq API |
-| **LLM — Table Summarization** | Llama 3.1 8B Instant via Groq API |
+| **LLM — Routing & Answering** | `qwen/qwen3.8-27b` via Groq API (set by `GROQ_MODEL` in `.env`) |
+| **LLM — Table Summarization** | Same model by default (override with `GROQ_SMALL_MODEL`) |
+| **LLM Config** | `llm_config.py` — one place for model choice, token limits and reasoning-text cleanup |
 | **Figure OCR** | RapidOCR (onnxruntime) |
 | **Excel I/O** | pandas, openpyxl |
 
@@ -47,6 +48,7 @@ ScholarRAG/
 ├── extractor.py      # Multi-modal PDF extraction (text, TATR tables, images)
 ├── indexer.py        # FAISS + BM25 indexing for text, tables (with LLM summaries), image captions
 ├── retriever.py      # Query routing, hybrid retrieval, reranking and answer generation
+├── llm_config.py     # Groq model settings, token caps, strips <think> reasoning text
 ├── excel_io.py       # Read queries (with optional Source filter) / write answers to Queries.xlsx
 ├── Queries.xlsx      # Input: Query + optional Source columns; Output: answers written to column B
 ├── data/
@@ -68,7 +70,7 @@ ScholarRAG/
 ### Indexing Phase (`python main.py index`)
 
 1. For each PDF in `data/papers/`:
-   - **Tables** are extracted using the Microsoft Table Transformer (TATR) `v1.1-all` model. Each table is converted to a pristine Markdown file and stored in SQLite. It is then summarized into a dense prose paragraph by **Llama 3.1 8B** before embedding.
+   - **Tables** are extracted using the Microsoft Table Transformer (TATR) `v1.1-all` model. Each table is converted to a pristine Markdown file and stored in SQLite. It is then summarized into a dense prose paragraph by the LLM before embedding (summaries are cached in `db/summary_cache.json`).
    - **Images** are extracted (vector figures and raster maps). Each image is mapped to its nearest figure caption, and any text inside the image is read with RapidOCR and appended to it.
    - **Text** is extracted page-by-page. Table and figure bounding boxes are strictly masked out to prevent corrupted extraction.
 2. Text chunks, figure captions (with OCR text), and table prose summaries (with the raw markdown grid stored silently as metadata) are all embedded using `BAAI/bge-base-en-v1.5` and indexed into a single FAISS store.
@@ -80,7 +82,7 @@ ScholarRAG/
 2. Reads queries from `Queries.xlsx`. The LLM auto-detects the relevant source document based on the question and the registry of indexed papers.
 3. The query is **routed** to one of four modes: `text`, `table`, `image`, or `hybrid` (analytical).
 4. For **table lookups**, if structured output is requested, the LLM generates both a prose explanation and a Markdown table.
-5. For **analytical hybrid queries**, context is truncated accurately at block boundaries, combined with surrounding text chunks, and passed to **Llama 3.3 70B** to generate a highly cohesive, sourced response.
+5. For **analytical hybrid queries**, context is truncated accurately at block boundaries, combined with surrounding text chunks, and passed to the LLM (**Qwen 3.8 27B** by default) to generate a highly cohesive, sourced response.
 6. Answers are written back iteratively to `Queries.xlsx`. Prose answers go in column B, images are embedded in column C, and generated tables are natively written into Excel cells beneath the answer.
 
 ---
@@ -97,9 +99,9 @@ cd ScholarRAG
 ### 2. Create a virtual environment
 
 ```bash
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # macOS/Linux
+python3 -m venv venv
+source venv/bin/activate      # macOS/Linux
+# venv\Scripts\activate      # Windows
 ```
 
 ### 3. Install dependencies
@@ -116,7 +118,20 @@ Create a `.env` file in the project root:
 
 ```
 GROQ_API_KEY=your_groq_api_key_here
+GROQ_MODEL=qwen/qwen3.8-27b
 ```
+
+Optional settings (defaults shown):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GROQ_MODEL` | `qwen/qwen3.8-27b` | Model for routing and answering |
+| `GROQ_SMALL_MODEL` | same as `GROQ_MODEL` | Model for table summaries during indexing |
+| `GROQ_ANSWER_MAX_TOKENS` | `900` | Max output tokens per answer |
+| `GROQ_ROUTER_MAX_TOKENS` | `500` | Max output tokens per routing call |
+| `GROQ_REASONING_FORMAT` | `hidden` | Hides Qwen's thinking text; set empty if Groq rejects it |
+
+Groq retires models from time to time. If you see `model_not_found`, change `GROQ_MODEL` to a current model from [Groq's models page](https://console.groq.com/docs/models) (e.g. `openai/gpt-oss-120b`) — no code changes needed.
 
 Get your free API key at [console.groq.com](https://console.groq.com).
 
@@ -157,3 +172,11 @@ Answers are written to a separate sheet per annexure name: prose in column B, fi
 - Re-running `python main.py index` resets and rebuilds the entire index from scratch (FAISS, SQLite, and BM25).
 - The FAISS index, BM25 pickle, and SQLite DB are gitignored — they are runtime artifacts and must be generated locally.
 - A delay is inserted between queries during the Q&A phase to respect Groq rate limits.
+- On Groq's free tier, Qwen 3.8 27B is limited to about 1,000 output tokens per minute. Each call is capped below that, and per-minute rate-limit errors are retried automatically with 20s / 40s / 60s back-off, so expect roughly a minute per query.
+- Table summaries are cached in `db/summary_cache.json`. If summarization failed in an earlier run, delete this file before re-indexing so the summaries are rebuilt.
+
+---
+
+## Author
+
+**Agastya Singal** — [github.com/agastya77](https://github.com/agastya77)
